@@ -367,7 +367,11 @@ func (f *FileWalker) Start() error {
 				if gerr != nil {
 					return f.stop(gerr)
 				}
-				return f.walkDirectoryRecursive(0, d, absoluteWalkRoot(d), globalIgnores, f.rootGitIgnores(d), []gitignore.GitIgnore{}, []gitignore.GitIgnore{}, []gitignore.GitIgnore{})
+				gitignores, gerr := f.rootGitIgnores(d)
+				if gerr != nil {
+					return f.stop(gerr)
+				}
+				return f.walkDirectoryRecursive(0, d, absoluteWalkRoot(d), globalIgnores, gitignores, []gitignore.GitIgnore{}, []gitignore.GitIgnore{}, []gitignore.GitIgnore{})
 			})
 		}
 
@@ -378,8 +382,10 @@ func (f *FileWalker) Start() error {
 			globalIgnores, gerr := f.buildGlobalIgnores(f.directory)
 			if gerr != nil {
 				_ = f.stop(gerr)
+			} else if gitignores, gerr := f.rootGitIgnores(f.directory); gerr != nil {
+				_ = f.stop(gerr)
 			} else {
-				_ = f.walkDirectoryRecursive(0, f.directory, absoluteWalkRoot(f.directory), globalIgnores, f.rootGitIgnores(f.directory), []gitignore.GitIgnore{}, []gitignore.GitIgnore{}, []gitignore.GitIgnore{})
+				_ = f.walkDirectoryRecursive(0, f.directory, absoluteWalkRoot(f.directory), globalIgnores, gitignores, []gitignore.GitIgnore{}, []gitignore.GitIgnore{}, []gitignore.GitIgnore{})
 			}
 			<-f.countingSemaphore
 		}
@@ -456,20 +462,87 @@ func (f *FileWalker) compileCustomPatterns() {
 	f.customPatterns = gitignore.Compile(strings.NewReader(combined), nil)
 }
 
-// rootGitIgnores returns the seed gitignores for a walk root, which is the
-// exclude file named by $GIT_DIR anchored at that root when there is one, and
-// nothing otherwise.
-func (f *FileWalker) rootGitIgnores(directory string) []gitignore.GitIgnore {
-	if len(f.gitExcludeFromEnv) == 0 {
-		return []gitignore.GitIgnore{}
+// rootGitIgnores returns the seed gitignores for a walk root. When $GIT_DIR is
+// set that is the exclude file it names, anchored at the root, and otherwise it
+// is whatever parentGitIgnores finds above the root.
+func (f *FileWalker) rootGitIgnores(directory string) ([]gitignore.GitIgnore, error) {
+	if f.IgnoreGitIgnore {
+		return []gitignore.GitIgnore{}, nil
 	}
 
 	abs, err := filepath.Abs(directory)
 	if err != nil {
-		return []gitignore.GitIgnore{}
+		if f.errorsHandler(err) {
+			return []gitignore.GitIgnore{}, nil
+		}
+		return nil, err
 	}
 
-	return []gitignore.GitIgnore{gitignore.New(bytes.NewReader(f.gitExcludeFromEnv), abs, nil)}
+	if !f.gitDirFromEnv {
+		return f.parentGitIgnores(abs)
+	}
+
+	if len(f.gitExcludeFromEnv) == 0 {
+		return []gitignore.GitIgnore{}, nil
+	}
+
+	return []gitignore.GitIgnore{gitignore.New(bytes.NewReader(f.gitExcludeFromEnv), abs, nil)}, nil
+}
+
+// parentGitIgnores returns the rules git applies to a directory from above it:
+// the info/exclude file of the repository holding it, then each .gitignore from
+// the repository root down to the directory's parent, every one anchored where
+// it was found. The directory's own files are left for the walk to read.
+//
+// There are none when the directory is itself a repository root, or is not in a
+// repository at all. The rules only ever apply to what is inside the directory,
+// so one that is itself ignored is still walked when it is asked for by name.
+func (f *FileWalker) parentGitIgnores(directory string) ([]gitignore.GitIgnore, error) {
+	var parents []string // nearest first
+	var gitInfo fs.FileInfo
+
+	for dir := directory; ; {
+		info, err := os.Stat(filepath.Join(dir, gitDirName))
+		if err == nil {
+			gitInfo = info
+			break
+		}
+
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		parents = append(parents, parent)
+		dir = parent
+	}
+
+	gitignores := []gitignore.GitIgnore{}
+	if gitInfo == nil || len(parents) == 0 {
+		return gitignores, nil
+	}
+
+	root := parents[len(parents)-1]
+	if content, err := os.ReadFile(gitInfoExcludePath(root, fs.FileInfoToDirEntry(gitInfo))); err == nil {
+		gitignores = append(gitignores, gitignore.New(bytes.NewReader(content), filepath.ToSlash(root), nil))
+	}
+
+	for _, parent := range slices.Backward(parents) {
+		gitIgnoreFile := filepath.Join(parent, GitIgnore)
+		if info, err := os.Stat(gitIgnoreFile); err != nil || info.IsDir() {
+			continue
+		}
+
+		content, err := f.osReadFile(gitIgnoreFile)
+		if err != nil {
+			if f.errorsHandler(err) {
+				continue // if asked to ignore it lets continue
+			}
+			return nil, err
+		}
+		gitignores = append(gitignores, gitignore.New(bytes.NewReader(content), filepath.ToSlash(parent), nil))
+	}
+
+	return gitignores, nil
 }
 
 // gitInfoExcludePath returns the path of the info/exclude file belonging to the
