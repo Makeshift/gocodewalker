@@ -231,9 +231,7 @@ func gitConformanceCases() []gitConformanceCase {
 // TestGitConformance walks each fixture and requires the walker to emit exactly
 // the files git says survive its ignore rules.
 func TestGitConformance(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is not installed")
-	}
+	requireGit(t)
 
 	for _, tc := range gitConformanceCases() {
 		t.Run(tc.Name, func(t *testing.T) {

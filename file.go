@@ -109,6 +109,8 @@ type FileWalker struct {
 	gitDirFromEnv          bool               // was $GIT_DIR set when this walk started
 	gitExcludeFromEnv      []byte             // contents of $GIT_DIR/info/exclude, read once per walk
 	customPatterns         gitignore.Patterns // CustomIgnorePatterns parsed once per walk
+	parentRulesMutex       sync.Mutex
+	parentRules            map[string]parentRules // rules from above the walk roots by directory, guarded by parentRulesMutex
 	countingSemaphore      chan bool
 	semaphoreCount         int
 	MaxDepth               int
@@ -349,6 +351,9 @@ func (f *FileWalker) Start() error {
 	// they hold are parsed once here rather than in every directory.
 	f.compileCustomPatterns()
 
+	// kept only for this walk, so that walking again sees any changed files
+	f.parentRules = map[string]parentRules{}
+
 	if len(f.directories) != 0 {
 		eg := errgroup.Group{}
 		for _, directory := range f.directories {
@@ -363,15 +368,7 @@ func (f *FileWalker) Start() error {
 				f.countingSemaphore <- true
 				defer func() { <-f.countingSemaphore }()
 
-				globalIgnores, gerr := f.buildGlobalIgnores(d)
-				if gerr != nil {
-					return f.stop(gerr)
-				}
-				gitignores, gerr := f.rootGitIgnores(d)
-				if gerr != nil {
-					return f.stop(gerr)
-				}
-				return f.walkDirectoryRecursive(0, d, absoluteWalkRoot(d), globalIgnores, gitignores, []gitignore.GitIgnore{}, []gitignore.GitIgnore{}, []gitignore.GitIgnore{})
+				return f.walkRoot(d)
 			})
 		}
 
@@ -379,14 +376,7 @@ func (f *FileWalker) Start() error {
 	} else {
 		if f.directory != "" {
 			f.countingSemaphore <- true
-			globalIgnores, gerr := f.buildGlobalIgnores(f.directory)
-			if gerr != nil {
-				_ = f.stop(gerr)
-			} else if gitignores, gerr := f.rootGitIgnores(f.directory); gerr != nil {
-				_ = f.stop(gerr)
-			} else {
-				_ = f.walkDirectoryRecursive(0, f.directory, absoluteWalkRoot(f.directory), globalIgnores, gitignores, []gitignore.GitIgnore{}, []gitignore.GitIgnore{}, []gitignore.GitIgnore{})
-			}
+			_ = f.walkRoot(f.directory)
 			<-f.countingSemaphore
 		}
 	}
@@ -410,6 +400,24 @@ func (f *FileWalker) Start() error {
 	f.walkMutex.Unlock()
 
 	return err
+}
+
+// walkRoot walks one of the directories the walker was asked for, seeded with
+// the ignore rules that apply to it from outside.
+func (f *FileWalker) walkRoot(directory string) error {
+	absDirectory := absoluteWalkRoot(directory)
+
+	globalIgnores, err := f.buildGlobalIgnores(absDirectory)
+	if err != nil {
+		return f.stop(err)
+	}
+
+	gitignores, err := f.rootGitIgnores(absDirectory)
+	if err != nil {
+		return f.stop(err)
+	}
+
+	return f.walkDirectoryRecursive(0, directory, absDirectory, globalIgnores, gitignores, []gitignore.GitIgnore{}, []gitignore.GitIgnore{}, []gitignore.GitIgnore{})
 }
 
 // readEnvGitExclude reads $GIT_DIR once for the whole walk and, when it is set,
@@ -463,14 +471,14 @@ func (f *FileWalker) compileCustomPatterns() {
 }
 
 // rootGitIgnores returns the seed gitignores for a walk root. When $GIT_DIR is
-// set that is the exclude file it names, anchored at the root, and otherwise it
-// is whatever parentGitIgnores finds above the root.
-func (f *FileWalker) rootGitIgnores(directory string) ([]gitignore.GitIgnore, error) {
+// set that is only the exclude file it names, anchored at the root, and
+// otherwise it is whatever parentGitIgnores finds above the root.
+func (f *FileWalker) rootGitIgnores(absDirectory string) ([]gitignore.GitIgnore, error) {
 	if f.IgnoreGitIgnore {
 		return []gitignore.GitIgnore{}, nil
 	}
 
-	abs, err := filepath.Abs(directory)
+	abs, err := filepath.Abs(absDirectory + "/")
 	if err != nil {
 		if f.errorsHandler(err) {
 			return []gitignore.GitIgnore{}, nil
@@ -496,53 +504,68 @@ func (f *FileWalker) rootGitIgnores(directory string) ([]gitignore.GitIgnore, er
 //
 // There are none when the directory is itself a repository root, or is not in a
 // repository at all. The rules only ever apply to what is inside the directory,
-// so one that is itself ignored is still walked when it is asked for by name.
+// so one ignored by a pattern naming it, such as build/, is still walked when it
+// is asked for. A pattern naming its contents, such as build/**, does match them.
 func (f *FileWalker) parentGitIgnores(directory string) ([]gitignore.GitIgnore, error) {
-	var parents []string // nearest first
-	var gitInfo fs.FileInfo
-
-	for dir := directory; ; {
-		info, err := os.Stat(filepath.Join(dir, gitDirName))
-		if err == nil {
-			gitInfo = info
-			break
-		}
-
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		parents = append(parents, parent)
-		dir = parent
+	parent := filepath.Dir(directory)
+	if parent == directory {
+		return []gitignore.GitIgnore{}, nil
+	}
+	if _, err := os.Stat(filepath.Join(directory, gitDirName)); err == nil {
+		return []gitignore.GitIgnore{}, nil
 	}
 
-	gitignores := []gitignore.GitIgnore{}
-	if gitInfo == nil || len(parents) == 0 {
-		return gitignores, nil
+	f.parentRulesMutex.Lock()
+	defer f.parentRulesMutex.Unlock()
+
+	rules, err := f.rulesBelow(parent)
+
+	return rules.gitignores, err
+}
+
+// parentRules is what a directory passes down to the walk roots below it.
+type parentRules struct {
+	gitignores   []gitignore.GitIgnore
+	inRepository bool
+}
+
+// rulesBelow returns the rules that apply to the entries of a directory. They
+// are kept for the rest of the walk, because parsing them is the expensive part
+// and hundreds of roots can share a parent. parentRulesMutex must be held.
+func (f *FileWalker) rulesBelow(directory string) (parentRules, error) {
+	if rules, ok := f.parentRules[directory]; ok {
+		return rules, nil
 	}
 
-	root := parents[len(parents)-1]
-	if content, err := os.ReadFile(gitInfoExcludePath(root, fs.FileInfoToDirEntry(gitInfo))); err == nil {
-		gitignores = append(gitignores, gitignore.New(bytes.NewReader(content), filepath.ToSlash(root), nil))
-	}
-
-	for _, parent := range slices.Backward(parents) {
-		gitIgnoreFile := filepath.Join(parent, GitIgnore)
-		if info, err := os.Stat(gitIgnoreFile); err != nil || info.IsDir() {
-			continue
+	rules := parentRules{gitignores: []gitignore.GitIgnore{}}
+	if info, err := os.Stat(filepath.Join(directory, gitDirName)); err == nil {
+		rules.inRepository = true
+		if content, err := os.ReadFile(gitInfoExcludePath(directory, fs.FileInfoToDirEntry(info))); err == nil {
+			rules.gitignores = append(rules.gitignores, gitignore.New(bytes.NewReader(content), filepath.ToSlash(directory), nil))
 		}
+	} else if parent := filepath.Dir(directory); parent != directory {
+		if rules, err = f.rulesBelow(parent); err != nil {
+			return parentRules{}, err
+		}
+	}
 
-		content, err := f.osReadFile(gitIgnoreFile)
-		if err != nil {
-			if f.errorsHandler(err) {
-				continue // if asked to ignore it lets continue
+	if rules.inRepository {
+		gitIgnoreFile := filepath.Join(directory, GitIgnore)
+		if info, err := os.Stat(gitIgnoreFile); err == nil && !info.IsDir() {
+			content, err := f.osReadFile(gitIgnoreFile)
+			if err == nil {
+				rules.gitignores = append(rules.gitignores, gitignore.New(bytes.NewReader(content), filepath.ToSlash(directory), nil))
+			} else if !f.errorsHandler(err) {
+				return parentRules{}, err
 			}
-			return nil, err
 		}
-		gitignores = append(gitignores, gitignore.New(bytes.NewReader(content), filepath.ToSlash(parent), nil))
 	}
 
-	return gitignores, nil
+	// clipped because every root below appends its own rules to this slice
+	rules.gitignores = slices.Clip(rules.gitignores)
+	f.parentRules[directory] = rules
+
+	return rules, nil
 }
 
 // gitInfoExcludePath returns the path of the info/exclude file belonging to the
@@ -615,12 +638,12 @@ func resolveGitDirFile(directory string, gitFile string) string {
 // ignores, meaning any ignore file discovered while walking overrides them.
 // Missing or unreadable files are passed through errorsHandler and skipped when it
 // returns true, consistent with how the other ignore file reads behave.
-func (f *FileWalker) buildGlobalIgnores(directory string) ([]gitignore.GitIgnore, error) {
+func (f *FileWalker) buildGlobalIgnores(absDirectory string) ([]gitignore.GitIgnore, error) {
 	if len(f.CustomIgnoreFiles) == 0 {
 		return []gitignore.GitIgnore{}, nil
 	}
 
-	abs, err := filepath.Abs(directory)
+	abs, err := filepath.Abs(absDirectory + "/")
 	if err != nil {
 		if f.errorsHandler(err) {
 			return []gitignore.GitIgnore{}, nil
@@ -659,15 +682,23 @@ func (f *FileWalker) buildGlobalIgnores(directory string) ([]gitignore.GitIgnore
 // A root that cannot be resolved is returned unchanged, which leaves the walk
 // passing the relative path it always did and MatchIsDir resolving it the old
 // way, so a failure here costs speed rather than correctness.
+//
+// Symlinks are followed, as git does, because the ignore files that apply to a
+// directory are the ones above where it really is. Only matching uses this
+// path, so the locations handed out keep the one that was asked for.
 func absoluteWalkRoot(directory string) string {
 	abs, err := filepath.Abs(directory)
 	if err != nil {
 		return directory
 	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
 
 	// A trailing separator would make the concatenation below produce "//name".
 	// Abs only leaves one on a volume root, "/" or "C:\\", so this trims exactly
-	// that case and turns it into the empty prefix the concatenation wants.
+	// that case and turns it into the empty prefix the concatenation wants. Where
+	// the directory itself is needed the separator has to be put back.
 	return strings.TrimSuffix(filepath.ToSlash(abs), "/")
 }
 
@@ -743,7 +774,7 @@ func (f *FileWalker) walkDirectoryRecursive(iteration int,
 	// be set, since that path has always seeded it beneath everything.
 	if !f.IgnoreGitIgnore && !f.gitDirFromEnv && gitEntry != nil {
 		if content, err := os.ReadFile(gitInfoExcludePath(directory, gitEntry)); err == nil {
-			abs, err := filepath.Abs(directory)
+			abs, err := filepath.Abs(absDirectory + "/")
 			if err == nil {
 				gitExclude := gitignore.New(bytes.NewReader(content), abs, nil)
 				if gitExclude != nil {
@@ -769,7 +800,7 @@ func (f *FileWalker) walkDirectoryRecursive(iteration int,
 					return f.stop(err)
 				}
 
-				abs, err := filepath.Abs(directory)
+				abs, err := filepath.Abs(absDirectory + "/")
 				if err != nil {
 					if f.errorsHandler(err) {
 						continue // if asked to ignore it lets continue
@@ -792,7 +823,7 @@ func (f *FileWalker) walkDirectoryRecursive(iteration int,
 					return f.stop(err)
 				}
 
-				abs, err := filepath.Abs(directory)
+				abs, err := filepath.Abs(absDirectory + "/")
 				if err != nil {
 					if f.errorsHandler(err) {
 						continue // if asked to ignore it lets continue
@@ -821,7 +852,7 @@ func (f *FileWalker) walkDirectoryRecursive(iteration int,
 					return f.stop(err)
 				}
 
-				abs, err := filepath.Abs(directory)
+				abs, err := filepath.Abs(absDirectory + "/")
 				if err != nil {
 					if f.errorsHandler(err) {
 						continue // if asked to ignore it lets continue
@@ -846,7 +877,7 @@ func (f *FileWalker) walkDirectoryRecursive(iteration int,
 					return f.stop(err)
 				}
 
-				abs, err := filepath.Abs(directory)
+				abs, err := filepath.Abs(absDirectory + "/")
 				if err != nil {
 					if f.errorsHandler(err) {
 						continue // if asked to ignore it lets continue
@@ -888,7 +919,7 @@ func (f *FileWalker) walkDirectoryRecursive(iteration int,
 		// resolving this directory the way this always did.
 		base := absDirectory
 		if !filepath.IsAbs(base) {
-			abs, err := filepath.Abs(directory)
+			abs, err := filepath.Abs(absDirectory + "/")
 			if err != nil {
 				if !f.errorsHandler(err) {
 					return f.stop(err)

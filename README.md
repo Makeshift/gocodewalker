@@ -9,7 +9,7 @@ some are nested. This library is the answer.
 
  - Designed to walk code repositories or find the root of them.
  - By default, respects both .gitignore and .ignore files (can be disabled) and nested ones for accuracy
- - Starting below the root of a git repository still applies the .gitignore files above, as git does
+ - Starting below the root of a git repository still applies the .gitignore files above, as git does (unless `IgnoreGitIgnore` or `$GIT_DIR` is set)
  - Has configurable options for skipping files based on regex, extension or general match
  - Uses readdir to provide as fast as possible file walking
 

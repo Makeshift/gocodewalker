@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -22,13 +24,7 @@ func writeTree(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
 
 	for name, body := range files {
-		full := filepath.Join(dir, filepath.FromSlash(name))
-		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(body), 0600); err != nil {
-			t.Fatal(err)
-		}
+		writeFile(t, filepath.Join(dir, filepath.FromSlash(name)), body)
 	}
 }
 
@@ -231,17 +227,113 @@ func TestParentGitIgnoreOutsideRepository(t *testing.T) {
 }
 
 // TestParentGitIgnoreIgnoredStart checks that a directory asked for by name is
-// walked even though the repository ignores it.
+// walked even though the repository ignores it, unless the pattern ignores its
+// contents rather than the directory.
 func TestParentGitIgnoreIgnoredStart(t *testing.T) {
-	dir := t.TempDir()
-	writeTree(t, dir, map[string]string{
-		".git/HEAD": "", GitIgnore: "build/\n*.log\n",
-		"build/x.go": "", "build/x.log": "", "build/deep/y.go": "",
-	})
+	for pattern, want := range map[string][]string{
+		"build/":    {"deep/y.go", "x.go"},
+		"/build":    {"deep/y.go", "x.go"},
+		"build/**":  nil,
+		"/build/*":  nil,
+		"build/x.*": {"deep/y.go"},
+	} {
+		dir := t.TempDir()
+		writeTree(t, dir, map[string]string{
+			".git/HEAD": "", GitIgnore: pattern + "\n*.log\n",
+			"build/x.go": "", "build/x.log": "", "build/deep/y.go": "",
+		})
 
-	want := []string{"deep/y.go", "x.go"}
-	if got := walkerSurvivors(t, filepath.Join(dir, "build")); !slices.Equal(got, want) {
-		t.Errorf("got %v, want %v", got, want)
+		if got := walkerSurvivors(t, filepath.Join(dir, "build")); !slices.Equal(got, want) {
+			t.Errorf("%s: got %v, want %v", pattern, got, want)
+		}
+	}
+}
+
+// TestParentGitIgnoreSymlinkedStart checks that a start directory reached
+// through a symlink gets the rules of the repository it really is in, while
+// locations keep the path that was asked for.
+func TestParentGitIgnoreSymlinkedStart(t *testing.T) {
+	requireGit(t)
+
+	home := t.TempDir()
+	base := t.TempDir()
+	writeTree(t, base, map[string]string{
+		"repo/" + GitIgnore: "/pkg/build/\n", "repo/pkg/" + GitIgnore: "/deep/z.go\n",
+		"repo/pkg/a.go": "", "repo/pkg/build/b.go": "", "repo/pkg/deep/z.go": "", "repo/pkg/deep/c.go": "",
+		"other/" + GitIgnore: "*.go\n",
+	})
+	runGit(t, filepath.Join(base, "repo"), home, "init", "-q", ".")
+	runGit(t, filepath.Join(base, "other"), home, "init", "-q", ".")
+
+	want := []string{"a.go", "deep/c.go"}
+	for _, link := range []string{"other/link", "outside"} {
+		link = filepath.Join(base, filepath.FromSlash(link))
+		if err := os.Symlink(filepath.Join(base, "repo", "pkg"), link); err != nil {
+			t.Skipf("cannot create a symlink: %v", err)
+		}
+
+		requireSameAsGit(t, link, home)
+		if got := walkerSurvivors(t, link); !slices.Equal(got, want) {
+			t.Errorf("%s: got %v, want %v", link, got, want)
+		}
+
+		queue := make(chan *File, 16)
+		for _, location := range collect(t, NewFileWalker(link, queue), queue) {
+			if !strings.HasPrefix(location, filepath.ToSlash(link)+"/") {
+				t.Errorf("location %s does not start with %s", location, link)
+			}
+		}
+	}
+}
+
+// TestParentGitIgnoreSharedByRoots checks that roots with a parent in common
+// read its rules once, and that none sees what a sibling adds to them.
+func TestParentGitIgnoreSharedByRoots(t *testing.T) {
+	dir := t.TempDir()
+	tree := map[string]string{
+		".git/info/exclude": "*.bak\n", GitIgnore: "*.log\n", "pkg/" + GitIgnore: "*.tmp\n",
+	}
+	var roots, want []string
+	for i := range 50 {
+		name := "pkg/" + strconv.Itoa(i) + "/"
+		roots = append(roots, filepath.Join(dir, filepath.FromSlash(name)))
+		want = append(want, name+GitIgnore, name+"keep.go")
+		tree[name+GitIgnore] = "own" + strconv.Itoa(i) + ".go\n"
+		tree[name+"own"+strconv.Itoa(i)+".go"] = ""
+		// ignored by the next root only
+		tree[name+"own"+strconv.Itoa(i+1)+".go"] = ""
+		want = append(want, name+"own"+strconv.Itoa(i+1)+".go")
+		for _, file := range []string{"keep.go", "x.log", "x.tmp", "x.bak"} {
+			tree[name+file] = ""
+		}
+	}
+	writeTree(t, dir, tree)
+	sort.Strings(want)
+
+	queue := make(chan *File, 1024)
+	walker := NewParallelFileWalker(roots, queue)
+	walker.IncludeHidden = true
+	var mu sync.Mutex
+	reads := map[string]int{}
+	walker.osReadFile = func(name string) ([]byte, error) {
+		mu.Lock()
+		reads[name]++
+		mu.Unlock()
+
+		return os.ReadFile(name)
+	}
+
+	var got []string
+	for _, location := range collect(t, walker, queue) {
+		got = append(got, strings.TrimPrefix(location, filepath.ToSlash(dir)+"/"))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("only wanted: %v\n only walker: %v", missing(want, got), missing(got, want))
+	}
+	for name, count := range reads {
+		if count != 1 {
+			t.Errorf("%s was read %d times", name, count)
+		}
 	}
 }
 
@@ -290,7 +382,17 @@ func TestParentGitIgnoreRelativeStart(t *testing.T) {
 		".git/HEAD": "", GitIgnore: "/sub/build\n*.log\n",
 		"sub/build/x.go": "", "sub/x.go": "", "sub/x.log": "", "sub/deep/y.log": "",
 	})
-	t.Chdir(filepath.Join(dir, "sub", "deep"))
+
+	// os.Chdir rather than t.Chdir, which needs a newer Go than this module
+	// declares
+	previous, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(filepath.Join(dir, "sub", "deep")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(previous) })
 
 	if got := walkerSurvivors(t, ".."); !slices.Equal(got, []string{"x.go"}) {
 		t.Errorf("walking ..: got %v, want x.go", got)
